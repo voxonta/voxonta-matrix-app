@@ -67,6 +67,27 @@ may not write in the room, the call is not recorded, and the log says why.
 - The change is stored before the bot confirms it, and the capture service
   stops sending audio within one poll (`POLL_INTERVAL`, see below).
 
+## Yandex Telemost meetings
+
+Post a Telemost link (`https://telemost.yandex.ru/j/…`, Yandex 360 links too) in
+a room the bot serves, and a Voxonta bot joins that meeting. The bot runs on the
+Voxonta side: the integration only asks the launch API for it, with the
+installation's gateway key, so the meeting is filed under this installation.
+
+- The bot replies to the link at once — it is on its way, or every bot slot is
+  taken and the link should be posted again in a few minutes.
+- Once the bot is in the meeting the room is told so; if it could not get in
+  (a waiting room nobody opened, a signed-out bot account, a page it could not
+  find its way around), the room is told why and no results will follow.
+- The results are published in the same room as a call's, when the meeting
+  ends. Posting the same link again sends no second bot.
+- `!без-записи` does not apply: a posted link is an explicit request.
+- In a room run by the widget the bot can be invited for this alone: the
+  widget keeps the room's Element calls, the bot only answers Telemost links.
+
+Turn it off with `TELEMOST_ENABLED=false`. The launch API is expected next to
+the gateway (`GATEWAY_URL/v1/launch`); `TELEMOST_LAUNCH_URL` points elsewhere.
+
 ## Results in the room
 
 Once a meeting is finished on the gateway — the analysis is done, usually an
@@ -160,6 +181,8 @@ nothing more.
 | `SERVICE_PORT` | no | `8081` — for the capture service |
 | `CALL_END_GRACE_S` | no | `90` |
 | `COLLECT_INTERVAL_S` | no | `60` — how often to ask the gateway about ended meetings |
+| `TELEMOST_ENABLED` | no | `true` — send a bot to Telemost links posted in served rooms |
+| `TELEMOST_LAUNCH_URL` | no | `GATEWAY_URL` — where the Telemost launch API is |
 | `LOG_LEVEL` | no | `INFO` |
 
 ### Two ports, on purpose

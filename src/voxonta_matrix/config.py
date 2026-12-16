@@ -74,6 +74,11 @@ class Config:
     # call there would cut one meeting in two.
     call_end_grace_s: float = 90.0
 
+    # A Telemost link posted in a served room sends a bot to that meeting,
+    # through the launch API next to the gateway (or at TELEMOST_LAUNCH_URL).
+    telemost_enabled: bool = True
+    telemost_launch_url: str = ""
+
     # Standalone widget is opt-in. Bot mode retains its existing defaults.
     bot_mode_enabled: bool = True
     widget_enabled: bool = False
@@ -164,5 +169,7 @@ class Config:
             appservice_port=int(env.get("APPSERVICE_PORT") or 8080),
             service_port=int(env.get("SERVICE_PORT") or 8081),
             call_end_grace_s=float(env.get("CALL_END_GRACE_S") or 90),
+            telemost_enabled=env.get("TELEMOST_ENABLED", "true").lower() == "true",
+            telemost_launch_url=(env.get("TELEMOST_LAUNCH_URL") or "").rstrip("/"),
             log_level=(env.get("LOG_LEVEL") or "INFO").upper(),
         )

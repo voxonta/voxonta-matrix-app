@@ -73,3 +73,28 @@ def notice(text: str, reply_to: str | None = None) -> dict:
     if reply_to:
         content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to}}
     return content
+
+
+# ── a Telemost link shared in the room ──
+TELEMOST_JOINING = ("Отправляю бота на встречу Телемоста. Расшифровка появится здесь, "
+                    "когда встреча закончится.")
+TELEMOST_IN = "Бот вошёл во встречу Телемоста, идёт расшифровка."
+TELEMOST_BUSY = ("Сейчас все боты Телемоста заняты на других встречах. Пришлите ссылку "
+                 "ещё раз через несколько минут.")
+TELEMOST_NOT_SENT = ("Не удалось отправить бота на встречу Телемоста. Попробуйте ещё раз "
+                     "через несколько минут.")
+TELEMOST_FAILED = "Бот не смог войти во встречу Телемоста: {why}. Расшифровки не будет."
+
+# Why a bot did not get in, as the launch API reports it, in people's words.
+_TELEMOST_WHY = {
+    "yandex_session_expired": "у бота истёк вход в аккаунт Яндекса, сообщите "
+                              "администратору Voxonta",
+    "join_button_missing": "на странице встречи не нашлось кнопки входа",
+    "no_audio_since_join": "его не впустили во встречу или в ней никто не говорил "
+                           "первые минуты",
+    "page_closed": "страница встречи закрылась",
+}
+
+
+def telemost_why(reason: str) -> str:
+    return _TELEMOST_WHY.get(reason, "сбой при запуске бота")

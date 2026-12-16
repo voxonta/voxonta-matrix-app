@@ -20,7 +20,16 @@ services:
       DATABASE_URL: postgresql://voxonta:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@database:5432/voxonta
       MATRIX_HOMESERVER_URL: ${MATRIX_HOMESERVER_URL:?Set MATRIX_HOMESERVER_URL}
       MATRIX_SERVER_NAME: ${MATRIX_SERVER_NAME:?Set MATRIX_SERVER_NAME}
-      BOT_MODE_ENABLED: 'false'
+      # The bot: a Matrix application service. Invited into a room, it sends
+      # a Voxonta bot to Telemost links posted there (and, in rooms without the
+      # widget, transcribes the room's calls). Needs the registration in
+      # appservice.yaml.example; without the variable an older .env keeps the
+      # widget-only setup it was written for.
+      BOT_MODE_ENABLED: ${BOT_MODE_ENABLED:-false}
+      MATRIX_AS_TOKEN: ${MATRIX_AS_TOKEN:-}
+      MATRIX_HS_TOKEN: ${MATRIX_HS_TOKEN:-}
+      MATRIX_BOT_LOCALPART: ${MATRIX_BOT_LOCALPART:-voxonta-bot}
+      TELEMOST_ENABLED: ${TELEMOST_ENABLED:-true}
       WIDGET_ENABLED: 'true'
       WIDGET_AUTO_TRANSCRIBE_DEFAULT: ${WIDGET_AUTO_TRANSCRIBE_DEFAULT:-false}
       WIDGET_AUTO_PUBLISH_DEFAULT: ${WIDGET_AUTO_PUBLISH_DEFAULT:-false}
@@ -37,6 +46,9 @@ services:
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:?Set GATEWAY_TOKEN}
     ports:
       - '127.0.0.1:${WIDGET_LOCAL_PORT:-8082}:8082'
+      # Transactions from Synapse to the bot. Local only: Synapse is the one
+      # caller, and the hs_token is all that stands between it and others.
+      - '127.0.0.1:${APPSERVICE_LOCAL_PORT:-8080}:8080'
     depends_on:
       database:
         condition: service_healthy

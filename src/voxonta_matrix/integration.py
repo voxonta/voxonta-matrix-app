@@ -17,7 +17,10 @@ The same job the Nextcloud app does for Talk, on Matrix:
   resume it with !запись, for the rest of the call;
 * the gateway is told who is in the room — when the call starts and again when
   it ends — so the archive can file the meeting for each of them. Matrix ids as
-  they are: matching them to archive accounts is the gateway's job.
+  they are: matching them to archive accounts is the gateway's job;
+* a Yandex Telemost link posted in the room sends a bot to that meeting
+  (telemost.py). Its results are published into the same room, like a call's,
+  and the room is told whether the bot got in.
 
 The capture service learns all of this from `calls()`, which it polls.
 """
@@ -37,6 +40,7 @@ from voxonta_matrix.matrix import MatrixError
 from voxonta_matrix.rooms import Room
 from voxonta_matrix.rtc import MAX_STICKY_MS, RTC_MEMBER_TYPES, livekit_room
 from voxonta_matrix.store import Call, Meeting
+from voxonta_matrix.telemost import BUSY, LAUNCHED, link_in
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,11 @@ ANNOUNCE_WARN_EVERY_S = 600
 # How long telling the gateway who was in a room is retried. After that the
 # gateway still has the call's own roster, by name, to go on.
 AUDIENCE_RETRY_S = 3600
+# A Telemost bot is asked how it is doing this often, and for this long. The
+# bot gives up on its own within about four minutes; past the watch, the room
+# simply hears nothing more until the results come.
+TELEMOST_POLL_S = 10
+TELEMOST_WATCH_S = 15 * 60
 
 
 class TryAgain(Exception):
@@ -64,11 +73,19 @@ def _transient(e: Exception) -> bool:
 
 
 class Integration:
-    def __init__(self, config, store, matrix, clock=time.time, gateway=None) -> None:
+    def __init__(self, config, store, matrix, clock=time.time, gateway=None,
+                 telemost=None) -> None:
         self.config = config
         self.store = store
         self.matrix = matrix
         self.gateway = gateway
+        # The launch API's client, or None when Telemost links are not acted on.
+        self.telemost = telemost
+        # Links seen in a transaction, launched once it is applied.
+        self._telemost_due: list[tuple[str, str, dict, str]] = []
+        self._telemost_tasks: set[asyncio.Task] = set()
+        # Launches whose bot has not yet got in: session id → watch.
+        self._telemost_watch: dict[str, dict] = {}
         self._clock = clock
         self.bot = config.bot_user_id
         self.rooms: dict[str, Room] = {}
@@ -166,6 +183,8 @@ class Integration:
         async with self._lock:
             if await self.store.txn_seen(txn_id):
                 return
+            # A transaction retried after TryAgain finds its links again.
+            self._telemost_due = []
             for event in events:
                 try:
                     await self._on_event(event)
@@ -180,17 +199,29 @@ class Integration:
             now = self._clock()
             await self.store.mark_txn(txn_id, now)
             await self.store.prune_txns(now - TXN_MEMORY_S)
+            due, self._telemost_due = self._telemost_due, []
+        # In the background: starting a bot takes seconds, and the homeserver
+        # must not hold the room's next events for it.
+        for launch in due:
+            task = asyncio.create_task(self._launch_telemost(*launch))
+            self._telemost_tasks.add(task)
+            task.add_done_callback(self._telemost_tasks.discard)
         await self._announce()
 
     async def _on_event(self, event: dict) -> None:
         room_id = event.get("room_id")
-        widget = getattr(self, "widget", None)
-        if widget and room_id in await widget.managed_rooms():
-            return
         if not room_id:
             return
         if event.get("type") == "m.room.member" and event.get("state_key") == self.bot:
+            # Taken in widget rooms too: the widget runs their calls, but the
+            # bot can still be invited there to act on Telemost links.
             await self._on_bot_membership(room_id, event)
+            return
+        widget = getattr(self, "widget", None)
+        if widget and room_id in await widget.managed_rooms():
+            # The widget's room: its calls are none of the bot's business, a
+            # shared Telemost link is.
+            self._telemost_link(room_id, "", event)
             return
         room = self.rooms.get(room_id)
         if room is None:
@@ -202,7 +233,18 @@ class Integration:
         if event.get("type") in RTC_MEMBER_TYPES:
             room.apply_rtc(event, int(self._clock() * 1000))
             return
+        if self._telemost_link(room.room_id, room.display_name(self.bot), event):
+            return
         room.apply(event)
+
+    def _telemost_link(self, room_id: str, room_name: str, event: dict) -> bool:
+        """Queue a launch if this is a Telemost link someone posted."""
+        if self.telemost is None or event.get("sender") == self.bot:
+            return False
+        link = link_in(event)
+        if link:
+            self._telemost_due.append((room_id, room_name, event, link))
+        return bool(link)
 
     async def _on_bot_membership(self, room_id: str, event: dict) -> None:
         membership = (event.get("content") or {}).get("membership")
@@ -252,6 +294,7 @@ class Integration:
         # Here and not after each transaction: the gateway is another service,
         # and the homeserver should not wait on it.
         await self._report_audience()
+        await self._watch_telemost()
 
     async def _reconcile(self) -> None:
         now = self._clock()
@@ -427,6 +470,104 @@ class Integration:
         except Exception as e:
             if _transient(e):
                 raise TryAgain() from e
+            logger.warning("could not answer in %s: %s", room_id, e)
+
+    # ── Telemost links ────────────────────────────────────────────────
+
+    async def launches_settled(self) -> None:
+        """Wait for the launches started so far (tests, shutdown)."""
+        while self._telemost_tasks:
+            await asyncio.gather(*list(self._telemost_tasks), return_exceptions=True)
+
+    async def _launch_telemost(self, room_id: str, room_name: str, event: dict,
+                               link: str) -> None:
+        """Ask for a bot, and remember the meeting so its files come to this room.
+
+        A link posted twice gets the same session back from the launch API and
+        no second bot; the meeting is then already remembered too.
+        """
+        event_id = str(event.get("event_id") or "")
+        try:
+            result = await self.telemost.launch(link, room_id)
+        except Exception:
+            logger.exception("asking for a Telemost bot failed")
+            result = None
+        if result is None or result.outcome != LAUNCHED:
+            text = commands.TELEMOST_BUSY if result is not None and result.outcome == BUSY \
+                else commands.TELEMOST_NOT_SENT
+            await self._tell(room_id, event_id, text, "telemost")
+            return
+        sid = result.session_id
+        now = self._clock()
+        try:
+            await self.store.add_meeting(Meeting(sid, room_id, room_name, int(now), int(now)))
+        except Exception:
+            # The bot is on its way regardless; the gateway's list of
+            # undelivered meetings is not where this one would be found again.
+            logger.exception("could not remember Telemost meeting %s for %s",
+                             sid[:8], room_id)
+        logger.info("sent a bot to a Telemost meeting from %s [%s] by %s", room_id,
+                    sid[:8], event.get("sender"))
+        if sid not in self._telemost_watch:
+            self._telemost_watch[sid] = {"room": room_id, "event": event_id,
+                                         "since": now, "next": now + TELEMOST_POLL_S}
+        await self._tell(room_id, event_id, commands.TELEMOST_JOINING, "telemost")
+
+    async def _watch_telemost(self) -> None:
+        """Tell each room whether its bot got in.
+
+        Asked of the launch API, which keeps every launch's stage. A service
+        that cannot say — unreachable, or older than its journal — is asked
+        until the watch runs out, then left: the results still come.
+        """
+        if self.telemost is None or not self._telemost_watch:
+            return
+        now = self._clock()
+        for sid, watch in list(self._telemost_watch.items()):
+            if now < watch["next"]:
+                continue
+            watch["next"] = now + TELEMOST_POLL_S
+            status = await self.telemost.status(sid)
+            if status is not None and status.state == "in_meeting":
+                del self._telemost_watch[sid]
+                await self._tell(watch["room"], watch["event"], commands.TELEMOST_IN,
+                                 "telemost-in")
+                await self._collect_soon(sid)
+            elif status is not None and status.state == "ended":
+                del self._telemost_watch[sid]
+                if status.failed:
+                    logger.warning("the Telemost bot for %s [%s] did not get in: %s",
+                                   watch["room"], sid[:8], status.reason)
+                    await self._tell(watch["room"], watch["event"],
+                                     commands.TELEMOST_FAILED.format(
+                                         why=commands.telemost_why(status.reason)),
+                                     "telemost-failed")
+                    await self._forget_meeting(sid, now)
+            elif now - watch["since"] >= TELEMOST_WATCH_S:
+                del self._telemost_watch[sid]
+
+    async def _collect_soon(self, session_id: str) -> None:
+        """The bot is in: the gateway knows the meeting now, so asking about
+        it is no longer backed off as if it never would."""
+        meeting = await self.store.get_meeting(session_id)
+        if meeting is not None and (meeting.misses or meeting.next_try):
+            meeting.misses, meeting.next_try = 0, 0.0
+            await self.store.save_meeting(meeting)
+
+    async def _forget_meeting(self, session_id: str, now: float) -> None:
+        """A bot that never got in leaves nothing to collect."""
+        meeting = await self.store.get_meeting(session_id)
+        if meeting is not None and meeting.done_at is None:
+            meeting.done_at = now
+            await self.store.save_meeting(meeting)
+
+    async def _tell(self, room_id: str, event_id: str, text: str, what: str) -> None:
+        """A reply to the message with the link. Best effort: nothing waits on
+        it, and the transaction id makes a retry the same message."""
+        try:
+            await self.matrix.send(room_id, notice(text, reply_to=event_id or None),
+                                   txn_id=f"voxonta.{what}.{event_id}")
+        except (MatrixError, aiohttp.ClientError, TimeoutError) as e:
             logger.warning("could not answer in %s: %s", room_id, e)
 
     # ── what the capture service sees ─────────────────────────────────
