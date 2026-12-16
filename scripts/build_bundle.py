@@ -64,7 +64,10 @@ def main():
             raise ValueError("commit deploy/capture.ref before building a distribution")
         package = Path(temp) / f"voxonta-{PRODUCT}"
         package.mkdir()
-        for name in ("compose.yaml", ".env.example", "README.md", "capture.ref"):
+        names = ["compose.yaml", ".env.example", "README.md", "capture.ref"]
+        if PRODUCT == "matrix":
+            names.append("appservice.yaml.example")
+        for name in names:
             shutil.copy2(source / "deploy" / name, package / name)
         capture = package / "capture"
         capture.mkdir()

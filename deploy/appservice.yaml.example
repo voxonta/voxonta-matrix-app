@@ -1,0 +1,23 @@
+# Registration of the Voxonta bot as a Matrix application service.
+# Copy next to Synapse, fill in the values, list the file in homeserver.yaml:
+#
+#   app_service_config_files:
+#     - /data/voxonta-appservice.yaml
+#
+# and restart Synapse. as_token / hs_token: two independent random hex strings
+# (32+ chars), the same as MATRIX_AS_TOKEN / MATRIX_HS_TOKEN in .env.
+id: voxonta
+# Where Synapse reaches the integration: APPSERVICE_LOCAL_PORT on this host
+# (http://127.0.0.1:8080 when Synapse runs on the host network), or the
+# integration's name on a Docker network shared with Synapse.
+url: http://127.0.0.1:8080
+as_token: <MATRIX_AS_TOKEN>
+hs_token: <MATRIX_HS_TOKEN>
+sender_localpart: voxonta-bot
+rate_limited: false
+namespaces:
+  users:
+    - exclusive: true
+      regex: "@voxonta-bot:example\\.org"
+  rooms: []
+  aliases: []

@@ -24,6 +24,7 @@ from voxonta_matrix.integration import Integration
 from voxonta_matrix.matrix import MatrixClient
 from voxonta_matrix.room_access import RoomAccess
 from voxonta_matrix.store import PostgresStore
+from voxonta_matrix.telemost import TelemostClient
 from voxonta_matrix.widget import Widget
 from voxonta_matrix.widget_http import widget_app
 from voxonta_matrix.widget_store import PostgresWidgetStore
@@ -60,7 +61,12 @@ async def run(config: Config) -> None:
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
         matrix = MatrixClient(config.homeserver_url, config.as_token, config.bot_user_id, session)
         gateway = GatewayClient(config.gateway_url, config.gateway_token, session)
-        integration = Integration(config, store, matrix, gateway=gateway)
+        telemost = None
+        if config.telemost_enabled and config.bot_mode_enabled:
+            telemost = TelemostClient(config.telemost_launch_url or config.gateway_url,
+                                      config.gateway_token, session)
+        integration = Integration(config, store, matrix, gateway=gateway,
+                                  telemost=telemost)
         delivery = Delivery(
             store,
             gateway,
