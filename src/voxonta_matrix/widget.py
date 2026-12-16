@@ -131,7 +131,11 @@ class Widget:
                 if target["delivery_status"] in {"sending", "posted"}:
                     raise ValueError("Отправка уже началась; сначала нужно проверить её результат")
                 target["auto_publish"] = False
-                if target["delivery_status"] != "posted":
+                if target.get("event_id"):
+                    # A late file of a meeting already in the room: stopping it
+                    # does not unpublish what is there.
+                    _settle_late_kinds(target)
+                elif target["delivery_status"] != "posted":
                     target["delivery_status"] = "revoked"
             elif action == "publish":
                 meeting = next((m for m in record["meetings"] if m["session_id"] == value), None)
@@ -545,6 +549,7 @@ class Widget:
             return
         except GatewayUnavailable:
             return
+        _queue_late_kinds(meeting)
         # Acknowledgement is deliberately in a later tick, after the preceding
         # transaction containing the durable bytes has committed.
         if meeting.get("archive_committed"):
@@ -566,12 +571,17 @@ class Widget:
                 return
             publisher = meeting["publisher"]
             if not installed or publisher not in room.members:
-                meeting["delivery_status"] = "revoked"
+                if meeting.get("event_id"):
+                    # Late files of a meeting already in the room stay unsent,
+                    # but what was published is still there.
+                    _settle_late_kinds(meeting)
+                else:
+                    meeting["delivery_status"] = "revoked"
                 return
             files = {}
             for kind in ("summary", "transcript"):
                 artifact = meeting["artifacts"].get(kind)
-                if artifact is None:
+                if artifact is None or kind in meeting.get("published_kinds", ()):
                     continue
                 content = artifact.get("content")
                 if content is None:
@@ -580,6 +590,9 @@ class Widget:
                 name = re.sub(r'[\x00-\x1f\x7f/\\]', ' ', meeting["name"]).strip()[:100]
                 label = "Саммари" if kind == "summary" else "Расшифровка"
                 files[kind] = {"content": content, "filename": f"{date} {name} — {label}.md"}
+            if not files:
+                meeting["delivery_status"] = "posted"
+                return
             meeting["delivery_status"] = "sending"
         try:
             answer = await self.access.publish(room_id, publisher, sid, files)
@@ -590,6 +603,40 @@ class Widget:
             return
         async with self.store.transaction() as state:
             meeting = next(m for m in state["rooms"][room_id]["meetings"] if m["session_id"] == sid)
+            if outcome == "revoked" and meeting.get("event_id"):
+                _settle_late_kinds(meeting)
+                return
             meeting["delivery_status"] = outcome
+            if outcome == "posted" and answer:
+                meeting["published_kinds"] = sorted(
+                    set(meeting.get("published_kinds", ())) | set(files)
+                )
             if answer:
                 meeting["event_id"] = answer["event_id"]
+
+
+def _queue_late_kinds(meeting):
+    """Send what arrived after the meeting was already published.
+
+    A failed analysis publishes the transcript alone; when the gateway re-runs
+    it, the summary lands in the archive of a meeting already marked "posted",
+    and without this it would never reach the room (2026-12-16: four meetings,
+    analysis re-run after a gateway outage, summaries visible only in the
+    widget). Only kinds not yet published are sent: the Synapse adapter keys
+    its de-duplication by room, meeting and kind, so a changed transcript is not
+    a new message, and a meeting published before this field existed resends
+    what it has once, which the adapter answers with the events it already sent.
+    """
+    if meeting["delivery_status"] != "posted":
+        return
+    if set(meeting["artifacts"]) - set(meeting.get("published_kinds", ())):
+        meeting["delivery_status"] = "pending"
+
+
+def _settle_late_kinds(meeting):
+    """Give up on late files without unpublishing: the meeting stays "posted",
+    and what it holds now is not offered again on the next tick."""
+    meeting["delivery_status"] = "posted"
+    meeting["published_kinds"] = sorted(
+        set(meeting.get("published_kinds", ())) | set(meeting["artifacts"])
+    )
