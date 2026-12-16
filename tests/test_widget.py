@@ -28,6 +28,7 @@ class Access:
         self.installed = True
         self.down = False
         self.sent = {}
+        self.calls = []
 
     async def activity(self):
         if self.down:
@@ -45,6 +46,7 @@ class Access:
         return copy.deepcopy(self.room), self.installed
 
     async def publish(self, room, sender, sid, files):
+        self.calls.append((sid, sorted(files)))
         self.sent.setdefault(sid, {"event_id": "$" + sid, "files": files})
         return self.sent[sid]
 
@@ -356,5 +358,102 @@ def test_failed_analysis_can_later_replace_raw_transcript_without_early_ack():
         assert await s.w.result(ROOM, BOB, sid, "transcript") == b"Enriched"
         await s.w.tick()
         assert s.gw.acked
+
+    asyncio.run(go())
+
+
+def test_summary_of_a_reanalysed_meeting_follows_the_published_transcript():
+    """Failed analysis publishes the transcript; the re-run's summary must reach
+    the room too, alone, and once (2026-12-16)."""
+
+    async def go():
+        s = setup()
+        await s.w.command(ROOM, ALICE, "settings", "auto", True)
+        sid = await start(s)
+        s.gw.put(sid, "failed", {"raw.md": ("transcript", b"Raw")})
+        await finish(s)
+        for _ in range(3):
+            await s.w.tick()
+        assert s.access.calls == [(sid, ["transcript"])]
+
+        s.gw.put(
+            sid,
+            "complete",
+            {
+                "01_Executive_Summary.md": ("summary", b"Summary"),
+                "09_Enriched_Transcript.md": ("analysis", b"Enriched"),
+            },
+        )
+        for _ in range(4):
+            await s.w.tick()
+
+        assert s.access.calls == [(sid, ["transcript"]), (sid, ["summary"])]
+        meeting = (await s.w.status(ROOM, ALICE))["meetings"][0]
+        assert meeting["delivery_status"] == "posted"
+        assert await s.w.result(ROOM, BOB, sid, "summary") == b"Summary"
+
+    asyncio.run(go())
+
+
+def test_meeting_published_before_the_fix_resends_once():
+    """No published_kinds yet: everything is offered once (the adapter answers
+    already-sent kinds with their old events), then nothing more."""
+
+    async def go():
+        s = setup()
+        await s.w.command(ROOM, ALICE, "settings", "auto", True)
+        sid = await start(s)
+        s.gw.put(sid, "complete", {"01_Executive_Summary.md": ("summary", b"Summary")})
+        await finish(s)
+        for _ in range(3):
+            await s.w.tick()
+        async with s.db.transaction() as state:
+            state["rooms"][ROOM]["meetings"][0].pop("published_kinds")
+        s.access.calls.clear()
+
+        for _ in range(4):
+            await s.w.tick()
+
+        assert s.access.calls == [(sid, ["summary"])]
+        assert (await s.w.status(ROOM, ALICE))["meetings"][0]["delivery_status"] == "posted"
+
+    asyncio.run(go())
+
+
+def test_late_summary_is_dropped_not_looped_when_publisher_left():
+    async def go():
+        s = setup()
+        await s.w.command(ROOM, ALICE, "settings", "auto", True)
+        sid = await start(s)
+        s.gw.put(sid, "failed", {"raw.md": ("transcript", b"Raw")})
+        await finish(s)
+        for _ in range(3):
+            await s.w.tick()
+        s.access.room.members.pop(ALICE)
+        s.gw.put(sid, "complete", {"01_Executive_Summary.md": ("summary", b"Summary")})
+        for _ in range(4):
+            await s.w.tick()
+
+        assert s.access.calls == [(sid, ["transcript"])]
+        meeting = (await s.w.status(ROOM, BOB))["meetings"][0]
+        assert meeting["delivery_status"] == "posted"
+        async with s.db.transaction() as state:
+            stored = state["rooms"][ROOM]["meetings"][0]
+            assert stored["delivery_status"] == "posted"
+            assert stored["published_kinds"] == ["summary", "transcript"]
+
+    asyncio.run(go())
+
+
+def test_unchanged_published_meeting_is_not_sent_again():
+    async def go():
+        s = setup()
+        await s.w.command(ROOM, ALICE, "settings", "auto", True)
+        sid = await start(s)
+        s.gw.put(sid, "complete", {"01_Executive_Summary.md": ("summary", b"Summary")})
+        await finish(s)
+        for _ in range(6):
+            await s.w.tick()
+        assert s.access.calls == [(sid, ["summary"])]
 
     asyncio.run(go())
