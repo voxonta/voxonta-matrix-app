@@ -101,10 +101,11 @@ class MemoryWidgetStore:
                 if old is None or _slim(old) != _slim(record):
                     self.rooms[room_id] = copy.deepcopy(_slim(record))
                     self.writes += 1
-                if "meetings" in record:
-                    if old is None or old.get("meetings") != record["meetings"]:
-                        self.meetings[room_id] = copy.deepcopy(record["meetings"])
-                        self.writes += 1
+                if "meetings" in record and (
+                    old is None or old.get("meetings") != record["meetings"]
+                ):
+                    self.meetings[room_id] = copy.deepcopy(record["meetings"])
+                    self.writes += 1
 
     async def read(self, rooms=None, meetings=True):
         async with self.lock:
