@@ -82,7 +82,7 @@ def test_nothing_is_posted_while_the_analysis_is_running():
     assert len(s.gateway.asked) == 2   # asked every tick, no backoff: it answered
 
 
-def test_a_complete_meeting_gets_the_summary_and_two_files_in_a_thread():
+def test_a_complete_meeting_gets_two_files_in_the_main_timeline_like_the_widget():
     async def go():
         s = Setup()
         await s.ended()
@@ -91,18 +91,17 @@ def test_a_complete_meeting_gets_the_summary_and_two_files_in_a_thread():
         return s, await s.meeting()
 
     s, meeting = run(go())
-    [message] = s.matrix.announcements()
-    assert message["body"].startswith("Встреча расшифрована: Дейли (Вт, 27 октября 2026)")
-    assert "Решили." in message["body"]
-    root = s.matrix.sent[0][3]
+    # No announcement, no thread: the summary, then the transcript.
+    assert s.matrix.announcements() == []
     assert s.matrix.files() == [
-        ("2026-10-27 Дейли — итоги.md", SUMMARY, root),
-        ("2026-10-27 Дейли — расшифровка.md", ENRICHED, root),
+        ("2026-10-27 Дейли — Саммари.md", SUMMARY),
+        ("2026-10-27 Дейли — Расшифровка.md", ENRICHED),
     ]
+    assert all(c["org.voxonta.meeting"] == SID for _, c, _, _ in s.matrix.sent)
     # Everything is acknowledged, published or not: the rest is not for the room.
     [(acked_sid, acked)] = s.gateway.acked
     assert acked_sid == SID and sorted(acked) == digests(FULL)
-    assert meeting.done_at is not None and meeting.thread_root == root
+    assert meeting.done_at is not None
 
 
 def test_on_the_free_plan_the_plain_transcript_is_published():
@@ -114,8 +113,8 @@ def test_on_the_free_plan_the_plain_transcript_is_published():
         return s
 
     s = run(go())
-    assert [name for name, _, _ in s.matrix.files()] == [
-        "2026-10-27 Дейли — итоги.md", "2026-10-27 - Дейли.md"]
+    assert s.matrix.files() == [("2026-10-27 Дейли — Саммари.md", SUMMARY),
+                                ("2026-10-27 Дейли — Расшифровка.md", PLAIN)]
 
 
 def test_a_meeting_without_analysis_is_published_once_it_has_stood_a_while():
@@ -132,12 +131,12 @@ def test_a_meeting_without_analysis_is_published_once_it_has_stood_a_while():
 
     s, before, meeting = run(go())
     assert before == 0
-    assert [m["body"] for m in s.matrix.announcements()] == ["Встреча расшифрована"]
-    assert [name for name, _, _ in s.matrix.files()] == ["2026-10-27 - Дейли.md"]
+    assert s.matrix.announcements() == []
+    assert s.matrix.files() == [("2026-10-27 Дейли — Расшифровка.md", PLAIN)]
     assert meeting.done_at is not None
 
 
-def test_a_failed_analysis_still_brings_the_transcript_and_a_rerun_joins_the_thread():
+def test_a_failed_analysis_still_brings_the_transcript_and_a_rerun_its_summary():
     async def go():
         s = Setup()
         await s.ended()
@@ -152,12 +151,11 @@ def test_a_failed_analysis_still_brings_the_transcript_and_a_rerun_joins_the_thr
 
     s, first, last = run(go())
     assert first.done_at is None and first.next_try > s.clock.now - 3600  # still watched
-    assert len(s.matrix.announcements()) == 1                            # announced once
-    root = s.matrix.sent[0][3]
-    assert [(name, thread) for name, _, thread in s.matrix.files()] == [
-        ("2026-10-27 - Дейли.md", root),
-        ("2026-10-27 Дейли — итоги.md", root),
-        ("2026-10-27 Дейли — расшифровка.md", root),
+    # The re-run adds the summary. The transcript is in the room already, and
+    # a kind is posted once — as the widget does, the enriched one is not.
+    assert s.matrix.files() == [
+        ("2026-10-27 Дейли — Расшифровка.md", PLAIN),
+        ("2026-10-27 Дейли — Саммари.md", SUMMARY),
     ]
     assert last.done_at is not None
 
@@ -198,14 +196,14 @@ def test_a_failure_halfway_resumes_without_posting_anything_twice():
         return s, half, await s.meeting()
 
     s, half, done = run(go())
-    assert len(half.published) == 1 and half.done_at is None
-    assert len(s.matrix.announcements()) == 1
-    assert [name for name, _, _ in s.matrix.files()] == [
-        "2026-10-27 Дейли — итоги.md", "2026-10-27 Дейли — расшифровка.md"]
+    assert "kind:summary" in half.published and "kind:transcript" not in half.published
+    assert half.done_at is None
+    assert [name for name, _ in s.matrix.files()] == [
+        "2026-10-27 Дейли — Саммари.md", "2026-10-27 Дейли — Расшифровка.md"]
     assert done.done_at is not None
 
 
-def test_a_lost_answer_to_the_announcement_does_not_post_it_twice():
+def test_a_lost_answer_to_a_file_does_not_post_it_twice():
     # The homeserver made the event but the answer never came back: the same
     # transaction id on the retry returns that event instead of a second one.
     async def go():
@@ -226,7 +224,6 @@ def test_a_lost_answer_to_the_announcement_does_not_post_it_twice():
         return s
 
     s = run(go())
-    assert len(s.matrix.announcements()) == 1
     assert len(s.matrix.files()) == 2
 
 
@@ -258,7 +255,7 @@ def test_a_damaged_file_is_not_published_and_is_asked_for_again():
 
     s, first = run(go())
     assert first.misses == 1 and first.published == []
-    assert len(s.matrix.announcements()) == 1 and len(s.matrix.files()) == 2
+    assert len(s.matrix.files()) == 2
 
 
 def test_an_unreachable_gateway_is_asked_less_and_less_often():
@@ -360,7 +357,7 @@ def test_a_finished_meeting_listed_again_is_acknowledged_not_reannounced():
         return s, await s.meeting()
 
     s, meeting = run(go())
-    assert len(s.matrix.announcements()) == 1 and len(s.matrix.files()) == 2
+    assert len(s.matrix.files()) == 2
     assert len(s.gateway.acked) == 2 and meeting.done_at is not None
 
 
@@ -374,3 +371,23 @@ def test_finished_meetings_are_forgotten_after_a_month():
         return await s.meeting()
 
     assert run(go()) is None
+
+
+def test_a_meeting_published_the_old_way_is_not_posted_again():
+    # Before 0.5.3 only digests were recorded, and files went into a thread.
+    # Such a meeting, listed again, must not be published a second time.
+    async def go():
+        s = Setup()
+        await s.ended()
+        s.gateway.put(SID, "complete", FREE)
+        meeting = await s.meeting()
+        meeting.thread_root = "$old"
+        meeting.published = digests(FREE)
+        meeting.done_at = s.clock.now
+        await s.store.save_meeting(meeting)
+        s.gateway.rows = [{"session_id": SID, "source": "element-call", "room_token": ROOM}]
+        await s.tick(60)
+        return s
+
+    s = run(go())
+    assert s.matrix.sent == []

@@ -91,19 +91,20 @@ the gateway (`GATEWAY_URL/v1/launch`); `TELEMOST_LAUNCH_URL` points elsewhere.
 ## Results in the room
 
 Once a meeting is finished on the gateway — the analysis is done, usually an
-hour or two after the call — the bot posts **«Встреча расшифрована: <topic>
-(<date>)»** with the summary as the message, and two files in a thread under
-it: the summary and the transcript, named as the Nextcloud app names them
-(`2026-10-27 Дейли — итоги.md`, `… — расшифровка.md`). Only those two, as in
-Nextcloud; the rest of the analysis stays on the gateway.
+hour or two after the call — the bot posts two file messages in the room's
+main timeline, the summary and then the transcript, exactly as the widget does:
+no announcement, no thread, named `2026-10-27 Дейли — Саммари.md` and
+`… — Расшифровка.md` (the call's date and the room's name). Only those two, as
+in Nextcloud; the rest of the analysis stays on the gateway.
 
 - Without analysis on the plan, the plain transcript is published once the
   meeting has stood at "transcribed" for 15 minutes.
 - If the analysis fails, the transcript is published anyway — a room has no
   folder to find it in otherwise — and the meeting is still watched: a re-run's
-  files join the same thread.
-- Nothing is posted twice: every file is recorded once it is in the room, and a
-  restart, a failed upload or a lost acknowledgement resumes from there.
+  summary is posted when it comes.
+- Nothing is posted twice: each kind of file is posted once — a transcript that
+  changes later is not posted again — and a restart, a failed upload or a lost
+  acknowledgement resumes from there.
 - Meetings this service lost track of are taken back from the gateway
   (`/v1/meetings/undelivered?source=element-call&consumer=matrix`). The gateway
   key may be shared with the Nextcloud app; each integration takes only its own
