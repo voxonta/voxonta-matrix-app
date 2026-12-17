@@ -12,7 +12,7 @@ Where this differs from Nextcloud, it is because a room has no folder:
 * a meeting whose analysis failed still gets its transcript published. In
   Nextcloud the file is written and shared either way; here the room is the
   only place it can go. The meeting is then still watched, because the gateway
-  re-runs a failed analysis, and what that produces joins the same thread;
+  re-runs a failed analysis, and the summary that produces is posted then;
 * a meeting left at "transcribed" — the plan has no analysis, the gateway
   moves on to "analyzing" at once otherwise — is published after a while
   rather than never;
@@ -30,7 +30,7 @@ from collections.abc import Callable
 
 from voxonta_matrix.gateway import GatewayUnavailable, UnknownMeeting
 from voxonta_matrix.matrix import MatrixError
-from voxonta_matrix.publication import announcement, choose, file_message, file_name
+from voxonta_matrix.publication import KINDS, choose, file_message, file_name
 from voxonta_matrix.store import Meeting
 
 logger = logging.getLogger(__name__)
@@ -164,34 +164,32 @@ class Delivery:
             await self._finish(meeting, now)
 
     async def _publish(self, meeting: Meeting, summary, transcript) -> None:
-        """Announce once, then each file not yet in the room, into its thread.
+        """Post each kind not yet in the room: the summary, then the transcript.
 
-        Saved after every step, so a failure halfway resumes where it stopped.
+        As the widget does: two file messages in the main timeline, no
+        announcement, no thread. A kind is posted once — a transcript that
+        changes later stays as it was posted. Saved after every file, so a
+        failure halfway resumes with the next one.
         """
-        fresh = [a for a in (summary, transcript)
-                 if a is not None and a.sha256 not in meeting.published]
+        fresh = [(kind, a) for kind, a in zip(KINDS, (summary, transcript))
+                 if a is not None and not _posted(meeting, kind, a)]
         if not fresh:
             if summary is None and transcript is None:
                 logger.info("%s produced nothing to publish", meeting.session_id[:8])
             return
         contents = {a.sha256: await self.gateway.artifact(meeting.session_id, a.sha256)
-                    for a in fresh}
-
-        if not meeting.thread_root:
-            text = contents.get(summary.sha256) if summary is not None else None
-            meeting.thread_root = await self.matrix.send(
-                meeting.room_id, announcement(text),
-                txn_id=f"voxonta.{meeting.session_id}.announcement")
-            await self.store.save_meeting(meeting)
-
-        for artifact in fresh:
+                    for _, a in fresh}
+        # A meeting taken back from the gateway has no start of its own.
+        started = meeting.started_at or meeting.ended_at
+        for kind, artifact in fresh:
             content = contents[artifact.sha256]
-            name = file_name(artifact, content)
+            name = file_name(kind, meeting.room_name, started)
             url = await self.matrix.upload(content, name, "text/markdown; charset=utf-8")
             await self.matrix.send(
-                meeting.room_id, file_message(name, url, len(content), meeting.thread_root),
-                txn_id=f"voxonta.{meeting.session_id}.{artifact.sha256[:16]}")
-            meeting.published.append(artifact.sha256)
+                meeting.room_id,
+                file_message(name, url, len(content), meeting.session_id),
+                txn_id=f"voxonta.{meeting.session_id}.{kind}")
+            meeting.published += [artifact.sha256, _KIND + kind]
             await self.store.save_meeting(meeting)
         logger.info("published %d file(s) of %s in %s", len(fresh), meeting.session_id[:8],
                     meeting.room_id)
@@ -215,3 +213,13 @@ class Delivery:
     async def _finish(self, meeting: Meeting, now: float) -> None:
         meeting.done_at = now
         await self.store.save_meeting(meeting)
+
+
+# `published` holds the digests posted and, since 0.5.3, a marker per kind.
+_KIND = "kind:"
+
+
+def _posted(meeting: Meeting, kind: str, artifact) -> bool:
+    """Whether this kind of file is in the room already. A meeting published
+    before the markers existed is known by its digests."""
+    return _KIND + kind in meeting.published or artifact.sha256 in meeting.published

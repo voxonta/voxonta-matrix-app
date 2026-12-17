@@ -124,10 +124,15 @@ class FakeMatrix:
     def announcements(self) -> list[dict]:
         return [c for _, c, _, _ in self.sent if c.get("msgtype") == "m.text"]
 
-    def files(self) -> list[tuple[str, bytes, str]]:
-        """(name, content, thread root) for every file posted."""
-        return [(c["body"], self.uploads[c["url"]][0], c["m.relates_to"]["event_id"])
-                for _, c, _, _ in self.sent if c.get("msgtype") == "m.file"]
+    def files(self) -> list[tuple[str, bytes]]:
+        """(name, content) for every file posted. They are in the main
+        timeline: a file in a thread or a reply is a failure here."""
+        out = []
+        for _, c, _, _ in self.sent:
+            if c.get("msgtype") == "m.file":
+                assert "m.relates_to" not in c, c
+                out.append((c["body"], self.uploads[c["url"]][0]))
+        return out
 
 
 FORBIDDEN = MatrixError(403, "M_FORBIDDEN", "not in room")
