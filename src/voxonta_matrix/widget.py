@@ -6,6 +6,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import json
 import logging
 import re
 import time
@@ -26,6 +27,11 @@ MAX_FILE_BYTES = 4 * 1024 * 1024
 SNAPSHOT_CONCURRENCY = 16
 ROOM_STATE_TIMEOUT_S = 1.5
 CAPTURE_START_GRACE_S = 15
+COMMAND_TTL_S = 30 * 86400
+# A capture report only matters while it is fresh (REPORT_TTL_S); a day is a
+# wide margin, and it keeps reports of long-gone calls from piling up.
+REPORT_KEEP_S = 86400
+PRUNE_EVERY_S = 60
 
 
 class Widget:
@@ -36,6 +42,7 @@ class Widget:
         self._snapshot_warning_at = float("-inf")
         self._snapshot_slots = asyncio.Semaphore(SNAPSHOT_CONCURRENCY)
         self._room_tasks: dict[str, asyncio.Task] = {}
+        self._pruned_at = float("-inf")
 
     async def authorize(self, room_id, user, *, admin=False):
         room, installed = await self.access.snapshot(room_id, self.clock())
@@ -61,7 +68,7 @@ class Widget:
             raise ValueError("Нужен request_id")
         room = await self.authorize(room_id, user, admin=action not in {"publish", "revoke"})
         now = self.clock()
-        async with self.store.transaction() as state:
+        async with self.store.transaction(rooms=[room_id]) as state:
             key = hashlib.sha256(f"{room_id}\0{user}\0{request_id}".encode()).hexdigest()
             fingerprint = [action, value]
             previous = state["commands"].get(key)
@@ -199,69 +206,70 @@ class Widget:
 
     async def status(self, room_id, user):
         room = await self.authorize(room_id, user)
-        async with self.store.transaction() as state:
-            record = state["rooms"].get(room_id, {})
-            call = record.get("call")
-            shown = dict(call) if call else None
-            if shown:
-                report = state["reports"].get(shown["session_id"], {})
-                if (
-                    self.clock() - report.get("at", 0) <= REPORT_TTL_S
-                    and report.get("revision") == shown["revision"]
-                ):
-                    shown["phase"] = report.get("phase", "unknown")
-                elif shown["phase"] not in {"starting", "stopping"}:
-                    shown["phase"] = "unknown"
-            meetings = [
-                {
-                    "session_id": m["session_id"],
-                    "phase": m["phase"],
-                    "name": m["name"],
-                    "delivery_status": m["delivery_status"],
-                    "artifacts": list(m["artifacts"]),
-                    "can_revoke": (
-                        user in {m.get("initiator"), m.get("publisher")}
-                        and m["delivery_status"] not in {"sending", "posted", "revoked"}
-                    ),
-                }
-                for m in reversed(record.get("meetings", []))
-                if user in {p["id"] for p in m["audience"]}
-            ]
-            return {
-                "room_name": room.display_name(""),
-                "can_control": room.is_admin(user),
-                "call": None
-                if shown is None
-                else {k: shown[k] for k in ("session_id", "phase", "revision")},
-                "can_revoke_call": bool(
-                    call
-                    and user in {call.get("initiator"), call.get("publisher")}
-                    and call["auto_publish"]
+        state = await self.store.read(rooms=[room_id])
+        record = state["rooms"].get(room_id, {})
+        call = record.get("call")
+        shown = dict(call) if call else None
+        if shown:
+            report = state["reports"].get(shown["session_id"], {})
+            if (
+                self.clock() - report.get("at", 0) <= REPORT_TTL_S
+                and report.get("revision") == shown["revision"]
+            ):
+                shown["phase"] = report.get("phase", "unknown")
+            elif shown["phase"] not in {"starting", "stopping"}:
+                shown["phase"] = "unknown"
+        meetings = [
+            {
+                "session_id": m["session_id"],
+                "phase": m["phase"],
+                "name": m["name"],
+                "delivery_status": m["delivery_status"],
+                "artifacts": list(m["artifacts"]),
+                "can_revoke": (
+                    user in {m.get("initiator"), m.get("publisher")}
+                    and m["delivery_status"] not in {"sending", "posted", "revoked"}
                 ),
-                "auto_publish": record.get(
-                    "auto_publish", record.get("settings", {}).get(user, False)
-                ),
-                "auto_transcribe": record.get("auto_transcribe", False),
-                "meetings": meetings,
             }
+            for m in reversed(record.get("meetings", []))
+            if user in {p["id"] for p in m["audience"]}
+        ]
+        return {
+            "room_name": room.display_name(""),
+            "can_control": room.is_admin(user),
+            "call": None
+            if shown is None
+            else {k: shown[k] for k in ("session_id", "phase", "revision")},
+            "can_revoke_call": bool(
+                call
+                and user in {call.get("initiator"), call.get("publisher")}
+                and call["auto_publish"]
+            ),
+            "auto_publish": record.get(
+                "auto_publish", record.get("settings", {}).get(user, False)
+            ),
+            "auto_transcribe": record.get("auto_transcribe", False),
+            "meetings": meetings,
+        }
 
     async def tick(self, *, collect=True, wait_for_rooms=True):
         now = self.clock()
-        async with self.store.transaction() as state:
-            # Keep observed calls until their grace period has elapsed.
-            room_ids = {
-                room_id
-                for room_id, record in state["rooms"].items()
-                if record.get("call") or record.get("rtc_live")
-            }
-            auto_enabled = {
-                room_id
-                for room_id, record in state["rooms"].items()
-                if record.get("auto_transcribe")
-            }
-            state["commands"] = {
-                k: v for k, v in state["commands"].items() if now - v["at"] < 30 * 86400
-            }
+        # Which rooms to look at needs no lock and no meetings: it changes nothing.
+        state = await self.store.read(meetings=False)
+        # Keep observed calls until their grace period has elapsed.
+        room_ids = {
+            room_id
+            for room_id, record in state["rooms"].items()
+            if record.get("call") or record.get("rtc_live")
+        }
+        auto_enabled = {
+            room_id
+            for room_id, record in state["rooms"].items()
+            if record.get("auto_transcribe")
+        }
+        if now - self._pruned_at >= PRUNE_EVERY_S:
+            self._pruned_at = now
+            await self._prune(now)
 
         # Renew existing leases even while discovery is waiting on Synapse.
         tasks = [self._schedule_room(room_id) for room_id in room_ids]
@@ -289,6 +297,18 @@ class Widget:
             await asyncio.gather(*tasks)
         if collect:
             await self.collect()
+
+    async def _prune(self, now):
+        """Forget answered commands after 30 days and capture reports once
+        nobody can ask about them. Written only when something went."""
+        async with self.store.transaction(rooms=[]) as state:
+            state["commands"] = {
+                k: v for k, v in state["commands"].items() if now - v["at"] < COMMAND_TTL_S
+            }
+            state["reports"] = {
+                k: v for k, v in state["reports"].items()
+                if now - v.get("at", 0) < REPORT_KEEP_S
+            }
 
     def _schedule_room(self, room_id, metadata=None):
         task = self._room_tasks.get(room_id)
@@ -321,7 +341,7 @@ class Widget:
             self._room_tasks.pop(room_id, None)
 
     async def _apply_room(self, room_id, metadata, room, installed):
-        async with self.store.transaction() as state:
+        async with self.store.transaction(rooms=[room_id]) as state:
             # Compute the lease after acquiring the store lock, never from the
             # start of discovery or from another room's response time.
             now = self.clock()
@@ -410,8 +430,7 @@ class Widget:
 
     async def collect(self):
         # Gateway/download latency must never hold the command/capture lease lock.
-        async with self.store.transaction() as state:
-            records = copy.deepcopy(state["rooms"])
+        records = (await self.store.read())["rooms"]
         for room_id, record in records.items():
             call = record.get("call")
             if call:
@@ -419,13 +438,21 @@ class Widget:
             for original in record["meetings"]:
                 updated = copy.deepcopy(original)
                 await self._collect(updated, self.clock())
-                async with self.store.transaction() as state:
-                    meetings = state["rooms"][room_id]["meetings"]
-                    for index, current in enumerate(meetings):
-                        if current["session_id"] == original["session_id"] and current == original:
-                            meetings[index] = updated
-                            break
-                if original.get("archive_committed"):
+                if updated != original:
+                    # Nothing new is the usual case for an archived meeting,
+                    # and the one that must not cost a write.
+                    async with self.store.transaction(rooms=[room_id]) as state:
+                        meetings = state["rooms"][room_id]["meetings"]
+                        for index, current in enumerate(meetings):
+                            if (current["session_id"] == original["session_id"]
+                                    and current == original):
+                                meetings[index] = updated
+                                break
+                # Only a meeting with something to send asks Synapse about the
+                # room. Asking for every archived meeting every minute was most
+                # of the adapter's traffic (~1.4 requests/s on the pilot).
+                if original.get("archive_committed") and \
+                        updated["delivery_status"] in {"pending", "sending"}:
                     await self._publish_pending(room_id, original["session_id"])
 
     def _capture(self, call, room, now):
@@ -455,32 +482,31 @@ class Widget:
         }
 
     async def calls_listing(self):
-        async with self.store.transaction() as state:
-            return [r["capture"] for r in state["rooms"].values() if r.get("capture")]
+        state = await self.store.read(meetings=False)
+        return [r["capture"] for r in state["rooms"].values() if r.get("capture")]
 
     async def managed_rooms(self):
-        async with self.store.transaction() as state:
-            return set(state["rooms"])
+        return await self.store.room_ids()
 
     async def unconfirmed_calls(self):
         now = self.clock()
-        async with self.store.transaction() as state:
-            count = 0
-            for record in state["rooms"].values():
-                call = record.get("call")
-                if not call or not call["recording"] or not call.get("automatic"):
-                    continue
-                report = state["reports"].get(call["session_id"], {})
-                if now - call["started_at"] >= CAPTURE_START_GRACE_S and (
-                    report.get("revision") != call["revision"]
-                    or report.get("phase") != "transcribing"
-                    or now - report.get("at", 0) > REPORT_TTL_S
-                ):
-                    count += 1
-            return count
+        state = await self.store.read(meetings=False)
+        count = 0
+        for record in state["rooms"].values():
+            call = record.get("call")
+            if not call or not call["recording"] or not call.get("automatic"):
+                continue
+            report = state["reports"].get(call["session_id"], {})
+            if now - call["started_at"] >= CAPTURE_START_GRACE_S and (
+                report.get("revision") != call["revision"]
+                or report.get("phase") != "transcribing"
+                or now - report.get("at", 0) > REPORT_TTL_S
+            ):
+                count += 1
+        return count
 
     async def report(self, reports):
-        async with self.store.transaction() as state:
+        async with self.store.transaction(meetings=False) as state:
             for report in reports[:100]:
                 if not isinstance(report, dict):
                     continue
@@ -499,22 +525,26 @@ class Widget:
 
     async def result(self, room_id, user, sid, kind):
         await self.authorize(room_id, user)
-        async with self.store.transaction() as state:
-            record = state["rooms"].get(room_id, {})
-            meeting = next((m for m in record.get("meetings", []) if m["session_id"] == sid), None)
-            if meeting is None or user not in {p["id"] for p in meeting["audience"]}:
-                raise PermissionError("Встреча недоступна")
-            artifact = meeting["artifacts"].get(kind)
-            if not artifact:
-                raise ValueError("Материал ещё не готов")
-            if "content" in artifact:
-                return base64.b64decode(artifact["content"])
+        state = await self.store.read(rooms=[room_id])
+        record = state["rooms"].get(room_id, {})
+        meeting = next((m for m in record.get("meetings", []) if m["session_id"] == sid), None)
+        if meeting is None or user not in {p["id"] for p in meeting["audience"]}:
+            raise PermissionError("Встреча недоступна")
+        artifact = meeting["artifacts"].get(kind)
+        if not artifact:
+            raise ValueError("Материал ещё не готов")
+        if "content" in artifact:
+            return base64.b64decode(artifact["content"])
         return await self.store.artifact(room_id, sid, kind)
 
     async def _collect(self, meeting, now):
         sid = meeting["session_id"]
         try:
-            await self.gateway.audience(sid, meeting["audience"])
+            # Told once per audience, not every minute for the life of the archive.
+            audience = _digest(meeting["audience"])
+            if meeting.get("audience_sent") != audience and \
+                    await self.gateway.audience(sid, meeting["audience"]):
+                meeting["audience_sent"] = audience
             if meeting["phase"] not in {"ready", "empty"}:
                 status = await self.gateway.meeting(sid)
                 if status.final or (
@@ -553,7 +583,12 @@ class Widget:
         # Acknowledgement is deliberately in a later tick, after the preceding
         # transaction containing the durable bytes has committed.
         if meeting.get("archive_committed"):
-            await self.gateway.ack(sid, [a["sha256"] for a in meeting["artifacts"].values()])
+            digests = sorted(a["sha256"] for a in meeting["artifacts"].values())
+            # Acknowledged once per set of files: ack is advisory and
+            # idempotent, and repeating it every minute only cost requests.
+            if meeting.get("acked") != digests:
+                await self.gateway.ack(sid, digests)
+                meeting["acked"] = digests
         elif meeting["artifacts"]:
             meeting["archive_committed"] = True
             return
@@ -565,7 +600,7 @@ class Widget:
             room, installed = await self.access.snapshot(room_id, self.clock())
         except (AccessUnavailable, PermissionError):
             return
-        async with self.store.transaction() as state:
+        async with self.store.transaction(rooms=[room_id]) as state:
             meeting = next(m for m in state["rooms"][room_id]["meetings"] if m["session_id"] == sid)
             if meeting["delivery_status"] not in {"pending", "sending"}:
                 return
@@ -601,7 +636,7 @@ class Widget:
             outcome, answer = "revoked", {}
         except AccessUnavailable:
             return
-        async with self.store.transaction() as state:
+        async with self.store.transaction(rooms=[room_id]) as state:
             meeting = next(m for m in state["rooms"][room_id]["meetings"] if m["session_id"] == sid)
             if outcome == "revoked" and meeting.get("event_id"):
                 _settle_late_kinds(meeting)
@@ -640,3 +675,7 @@ def _settle_late_kinds(meeting):
     meeting["published_kinds"] = sorted(
         set(meeting.get("published_kinds", ())) | set(meeting["artifacts"])
     )
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
